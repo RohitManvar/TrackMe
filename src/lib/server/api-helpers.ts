@@ -15,18 +15,20 @@ export function jsonError(message: string, status = 400, details?: unknown) {
   );
 }
 
-function extractErrorCodes(err: unknown): { codes: Set<string>; message: string } {
+function extractErrorDetails(err: unknown): { codes: Set<string>; message: string } {
   const codes = new Set<string>();
   const messages: string[] = [];
   let cur: unknown = err;
   for (let depth = 0; depth < 6 && cur && typeof cur === "object"; depth++) {
     const obj = cur as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown[] };
-    if (typeof obj.code === "string") codes.add(obj.code);
-    if (typeof obj.message === "string") messages.push(obj.message);
+    if (typeof obj.code === "string" && obj.code) codes.add(obj.code);
+    if (typeof obj.message === "string" && obj.message) messages.push(obj.message);
     if (Array.isArray(obj.errors)) {
       for (const inner of obj.errors) {
-        if (inner && typeof inner === "object" && typeof (inner as { code?: unknown }).code === "string") {
-          codes.add((inner as { code: string }).code);
+        if (inner && typeof inner === "object") {
+          const innerObj = inner as { code?: unknown; message?: unknown };
+          if (typeof innerObj.code === "string" && innerObj.code) codes.add(innerObj.code);
+          if (typeof innerObj.message === "string" && innerObj.message) messages.push(innerObj.message);
         }
       }
     }
@@ -35,17 +37,27 @@ function extractErrorCodes(err: unknown): { codes: Set<string>; message: string 
   return { codes, message: messages.join(" | ") };
 }
 
+function sanitizeMessage(msg: string): string {
+  return msg
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, "[redacted-db-url]")
+    .replace(/password=[^\s&'"]+/gi, "password=[redacted]")
+    .slice(0, 220);
+}
+
 export function handleApiError(err: unknown) {
   unstable_rethrow(err);
   if (err instanceof ZodError) {
     const first = err.issues[0];
     return jsonError(first?.message || "Invalid input", 400, err.issues);
   }
+  if (err instanceof SyntaxError) {
+    return jsonError("Invalid JSON request body.", 400);
+  }
   if (err instanceof DatabaseConfigurationError) {
     return jsonError(err.message, 503);
   }
 
-  const { codes, message } = extractErrorCodes(err);
+  const { codes, message } = extractErrorDetails(err);
   console.error("[API Error]", err);
 
   if (
@@ -53,10 +65,15 @@ export function handleApiError(err: unknown) {
     codes.has("ENOTFOUND") ||
     codes.has("ETIMEDOUT") ||
     codes.has("EAI_AGAIN") ||
-    message.includes("ECONNREFUSED")
+    codes.has("08001") ||
+    codes.has("08006") ||
+    codes.has("57P01") ||
+    codes.has("57P03") ||
+    message.includes("ECONNREFUSED") ||
+    message.includes("Connection terminated")
   ) {
     return jsonError(
-      "Cannot connect to PostgreSQL. Start the database (run `npm run dev` which auto-starts local Postgres, or `npm run db:local` / `docker compose up -d`) and verify DATABASE_URL.",
+      "Cannot connect to PostgreSQL. Start the database (run `npm run dev` locally or `docker compose up -d`) and verify DATABASE_URL.",
       503
     );
   }
@@ -69,15 +86,30 @@ export function handleApiError(err: unknown) {
     return jsonError("PostgreSQL database does not exist. Create the database or check DATABASE_URL.", 503);
   }
 
-  if (codes.has("SELF_SIGNED_CERT_IN_CHAIN") || codes.has("DEPTH_ZERO_SELF_SIGNED_CERT")) {
-    return jsonError("PostgreSQL SSL handshake failed. Check DATABASE_URL sslmode configuration.", 503);
+  if (codes.has("42501")) {
+    return jsonError("PostgreSQL permission denied for schema or table. Check database user privileges.", 503);
+  }
+
+  if (
+    codes.has("SELF_SIGNED_CERT_IN_CHAIN") ||
+    codes.has("DEPTH_ZERO_SELF_SIGNED_CERT") ||
+    codes.has("UNABLE_TO_VERIFY_LEAF_SIGNATURE") ||
+    codes.has("ERR_TLS_CERT_ALTNAME_INVALID") ||
+    codes.has("CERT_HAS_EXPIRED")
+  ) {
+    return jsonError("PostgreSQL SSL/TLS certificate verification failed. Check DATABASE_URL sslmode settings.", 503);
   }
 
   if (codes.has("23505")) {
     return jsonError("An account or record with this identifier already exists.", 409);
   }
 
-  return jsonError("Internal server error", 500);
+  const codeLabel = Array.from(codes)[0] || "UNKNOWN";
+  const safe = sanitizeMessage(message);
+  return jsonError(
+    safe ? `Server error (${codeLabel}): ${safe}` : `Server error (${codeLabel})`,
+    500
+  );
 }
 
 export async function requireAuth(): Promise<{ user: AuthUser } | { response: NextResponse }> {

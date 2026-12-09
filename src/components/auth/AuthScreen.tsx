@@ -29,9 +29,15 @@ export function AuthScreen() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { error?: string } & Partial<BootstrapResponse> = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { error: rawText ? `Server error (${res.status}): ${rawText.slice(0, 140)}` : `Server error (${res.status})` };
+      }
       if (!res.ok) {
-        setError(data.error || "Authentication failed");
+        setError(data.error || `Authentication failed (${res.status})`);
         return;
       }
       await applyBootstrap(data as BootstrapResponse);

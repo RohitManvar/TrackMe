@@ -1,8 +1,8 @@
 import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
+import { Pool, type PoolClient, type PoolConfig } from "pg";
 import * as schema from "./schema";
 
-const DEFAULT_DB_URL =
+const DEFAULT_DEV_DB_URL =
   "postgres://smartspend:smartspend_dev_password@localhost:5432/smartspend";
 
 const globalForDb = globalThis as unknown as {
@@ -10,17 +10,61 @@ const globalForDb = globalThis as unknown as {
   __smartspendSchemaReady?: Promise<void>;
 };
 
+export class DatabaseConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabaseConfigurationError";
+  }
+}
+
 export function getDatabaseUrl(): string {
-  return process.env.DATABASE_URL || DEFAULT_DB_URL;
+  const configured = process.env.DATABASE_URL?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production" && process.env.VERCEL) {
+    throw new DatabaseConfigurationError(
+      "DATABASE_URL is not configured in Vercel environment variables. Add a PostgreSQL connection string (e.g. Neon, Supabase, or Railway) and redeploy."
+    );
+  }
+  return DEFAULT_DEV_DB_URL;
+}
+
+function buildPoolConfig(connectionString: string): PoolConfig {
+  const config: PoolConfig = {
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  };
+
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    const sslMode = parsed.searchParams.get("sslmode")?.toLowerCase();
+    const isLocalHost =
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "postgres";
+
+    if (sslMode === "disable") {
+      config.ssl = false;
+    } else if (!isLocalHost || (sslMode && sslMode !== "disable")) {
+      config.ssl =
+        sslMode === "verify-full"
+          ? { rejectUnauthorized: true }
+          : { rejectUnauthorized: false };
+    }
+  } catch {
+    // Let pg parse non-standard connection strings as-is
+  }
+
+  return config;
 }
 
 export function getPool(): Pool {
   if (!globalForDb.__smartspendPool) {
-    globalForDb.__smartspendPool = new Pool({
-      connectionString: getDatabaseUrl(),
-      max: 10,
-      idleTimeoutMillis: 30_000,
-    });
+    const url = getDatabaseUrl();
+    globalForDb.__smartspendPool = new Pool(buildPoolConfig(url));
   }
   return globalForDb.__smartspendPool;
 }
@@ -30,10 +74,24 @@ export const db = drizzle(getPool(), { schema });
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!globalForDb.__smartspendSchemaReady) {
     globalForDb.__smartspendSchemaReady = (async () => {
-      const pool = getPool();
-      const client = await pool.connect();
+      let client: PoolClient | null = null;
       try {
-        await client.query("SELECT pg_advisory_lock(84192031)");
+        const pool = getPool();
+        client = await pool.connect();
+        // Fast check: if core tables already exist, skip DDL (safe with PgBouncer transaction pooling)
+        const check = await client.query<{ count: string }>(`
+          SELECT count(*)::text AS count
+          FROM information_schema.tables
+          WHERE table_schema = 'public'
+            AND table_name IN ('users', 'sessions', 'budget_configs', 'expenses', 'alert_logs', 'push_subscriptions', 'wishlist_items')
+        `);
+        if (Number(check.rows[0]?.count || 0) >= 7) {
+          return;
+        }
+
+        // Enable pgcrypto if supported (needed only on PostgreSQL < 13 for gen_random_uuid)
+        await client.query("CREATE EXTENSION IF NOT EXISTS pgcrypto").catch(() => null);
+
         await client.query(`
           CREATE TABLE IF NOT EXISTS users (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -145,8 +203,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
         globalForDb.__smartspendSchemaReady = undefined;
         throw err;
       } finally {
-        await client.query("SELECT pg_advisory_unlock(84192031)").catch(() => null);
-        client.release();
+        client?.release();
       }
     })();
   }

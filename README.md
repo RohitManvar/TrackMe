@@ -16,22 +16,25 @@ SmartSpend is a production-ready, mobile-first Personal Expense Tracker PWA buil
 ### 1. Environment Configuration
 Copy `.env.example` to `.env` and configure `DATABASE_URL`, `SESSION_SECRET`, and VAPID keys (`npx web-push generate-vapid-keys --json`).
 
-### 2. Start PostgreSQL
-Option A — **Docker Compose** (recommended for production/Linux/macOS/Docker Desktop):
+### 2. Start PostgreSQL & Run
+For local development, `npm run dev` automatically boots a local persistent PostgreSQL instance if `localhost:5432` is not already running:
 ```bash
-docker compose up -d
-```
-
-Option B — **Local Embedded PostgreSQL** (no Docker required for local dev):
-```bash
-npm run db:local
-```
-
-### 3. Push Schema & Run
-```bash
-npm run db:push
 npm run dev
 ```
+
+Or manage PostgreSQL explicitly (Docker Compose or standalone local cluster):
+```bash
+# Option A: Start PostgreSQL via Docker Compose
+docker compose up -d
+
+# Option B: Or start local embedded PostgreSQL separately
+npm run db:local
+
+# Push schema (optional; also auto-initialized on startup)
+npm run db:push
+```
+
+> **Deploying to Vercel / Cloud:** Set `DATABASE_URL` (e.g. Neon, Supabase, or Railway PostgreSQL), `SESSION_SECRET`, and VAPID keys in your platform's environment variables.
 
 Open [http://localhost:3000](http://localhost:3000).
 

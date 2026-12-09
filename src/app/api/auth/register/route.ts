@@ -31,29 +31,33 @@ export async function POST(req: Request) {
     }
 
     const passwordHash = await hashPassword(parsed.password);
-    const [createdUser] = await db
-      .insert(users)
-      .values({
-        name: parsed.name,
-        email: parsed.email,
-        passwordHash,
-      })
-      .returning({
-        id: users.id,
-        email: users.email,
-        name: users.name,
-        createdAt: users.createdAt,
+    const createdUser = await db.transaction(async (tx) => {
+      const [insertedUser] = await tx
+        .insert(users)
+        .values({
+          name: parsed.name,
+          email: parsed.email,
+          passwordHash,
+        })
+        .returning({
+          id: users.id,
+          email: users.email,
+          name: users.name,
+          createdAt: users.createdAt,
+        });
+
+      await tx.insert(budgetConfigs).values({
+        userId: insertedUser.id,
+        dailyLimit: DEFAULT_DAILY_LIMIT.toFixed(2),
+        weeklyLimit: DEFAULT_WEEKLY_LIMIT.toFixed(2),
+        monthlyLimit: DEFAULT_MONTHLY_LIMIT.toFixed(2),
+        rolloverEnabled: false,
+        timezone: DEFAULT_TIMEZONE,
+        categoryBudgets: {},
+        alertRules: DEFAULT_ALERT_RULES,
       });
 
-    await db.insert(budgetConfigs).values({
-      userId: createdUser.id,
-      dailyLimit: DEFAULT_DAILY_LIMIT.toFixed(2),
-      weeklyLimit: DEFAULT_WEEKLY_LIMIT.toFixed(2),
-      monthlyLimit: DEFAULT_MONTHLY_LIMIT.toFixed(2),
-      rolloverEnabled: false,
-      timezone: DEFAULT_TIMEZONE,
-      categoryBudgets: {},
-      alertRules: DEFAULT_ALERT_RULES,
+      return insertedUser;
     });
 
     await createSession(createdUser.id);
